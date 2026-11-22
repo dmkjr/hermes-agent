@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import re
 import time
@@ -752,9 +753,12 @@ _SUMMARY_TOKENS_CEILING = 10_000
 # After this many failures at one cursor, skip the exchange to avoid busy-looping.
 _MICRO_COMPACT_MAX_CONSECUTIVE_FAILURES = 3
 
-# Prompt-side char cap on the serialized turn block (~40K tokens; head+tail kept,
-# see _bound_summary_input). NEVER add a max_tokens wire cap on the summary call.
-_SUMMARY_INPUT_MAX_CHARS = 160_000
+# Prompt-side char cap on serialized turns. Set this environment variable to
+# 160000 before starting Hermes to restore the previous budget.
+# NEVER add a max_tokens wire cap on the summary call.
+_SUMMARY_INPUT_MAX_CHARS = (
+    160_000 if os.getenv("HERMES_COMPACTION_SUMMARY_INPUT_MAX_CHARS") == "160000" else 80_000
+)
 
 _PRUNED_TOOL_PLACEHOLDER = "[Old tool output cleared to save context space]"
 
