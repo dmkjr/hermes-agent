@@ -162,6 +162,10 @@ def main():
             "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n"
         )
         sys.stderr.flush()
+        # Use SIGKILL instead of os.abort() on macOS/POSIX so tests verify signal-death
+        # handling without triggering ReportCrash / Problem Reporter popups.
+        if hasattr(signal, "SIGKILL"):
+            os.kill(os.getpid(), signal.SIGKILL)
         os.abort()
 
     if script == "large_stderr":
