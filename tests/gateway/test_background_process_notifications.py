@@ -506,7 +506,7 @@ async def test_agent_notify_refused_completion_backs_off_then_sends_plain_notice
     await runner._run_process_watcher({**_watcher_dict(), "check_interval": 5, "notify_on_complete": True})
 
     assert runner._enqueue_process_completion_notification.await_count == rn._MAX_COMPLETION_INJECTION_ATTEMPTS
-    assert sleeps == [5, 10, 20, 40, 60, 60, 60, 60]
+    assert sleeps == [10, 20, 40, 60, 60, 60, 60]
     adapter = runner.adapters[Platform.TELEGRAM]
     if committed is True:
         adapter.send.assert_not_awaited()
@@ -835,3 +835,54 @@ async def test_raw_output_modes_are_human_facing(monkeypatch, tmp_path):
         assert "proc_deadbeef" not in text and "[Background process" not in text and "~" not in text
         assert "\x1b[" not in text
         assert "make -j8 all" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished_first", [False, True])
+async def test_agent_completion_wakes_without_interval(monkeypatch, tmp_path, finished_first):
+    """The process reader may publish before or after the gateway subscribes."""
+    import terminal_backends.process_registry as registry
+
+    runner = _build_runner(monkeypatch, tmp_path, "concise")
+    runner._launching_turn_active = AsyncMock(return_value=False)
+    runner._enqueue_process_completion_notification = AsyncMock(return_value=True)
+    session = registry.ProcessSession(id="proc_direct", command="fixture", notify_on_complete=True)
+    looked_up = asyncio.Event()
+
+    def lookup(sid):
+        assert sid == session.id
+        looked_up.set()
+        return session
+
+    def finish():
+        session.append_output("final line")
+        with session._lock:
+            session.mark_exited(0)
+        session._completion_event.set()
+
+    monkeypatch.setattr(registry.process_registry, "get", lookup)
+    if finished_first:
+        finish()
+    watcher = dict(_watcher_dict(session.id), check_interval=300, notify_on_complete=True)
+    async with asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(runner._watch_process(watcher))
+        await asyncio.wait_for(looked_up.wait(), 3)
+        if not finished_first:
+            await asyncio.to_thread(finish)
+        await asyncio.wait_for(task, 3)
+    runner._enqueue_process_completion_notification.assert_awaited_once()
+    assert runner._enqueue_process_completion_notification.await_args.args[1]["output"] == "final line"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detached,progress", [(False, True), (True, False)])
+async def test_progress_and_readerless_recovery_keep_timed_rechecks(detached, progress):
+    from terminal_backends.process_registry import ProcessSession
+    from terminal_backends.process_registry_wait import next_process_update
+
+    session = ProcessSession(id="proc_timed", command="fixture", detached=detached)
+    registry = _FakeRegistry([session, None])
+    result = await asyncio.wait_for(next_process_update(
+        registry, session.id, 0, progress=progress, retry_delay=None), 3)
+    assert result is None  # session disappeared before the timed recheck
+    assert not session._completion_event.is_set()

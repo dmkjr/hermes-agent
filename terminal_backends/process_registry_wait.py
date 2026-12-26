@@ -7,6 +7,7 @@ wait short (see ``ToolEntry.deadline_floor``). :class:`ProcessLingerMixin` is a 
 for its ``notify_on_complete`` processes.
 """
 
+import asyncio
 from contextlib import suppress
 import logging
 import os
@@ -139,3 +140,23 @@ class ProcessLingerMixin:
             logger.warning("One-shot exit linger timed out after %ss with %d background process(es) still running: %s — they may be killed when this process exits.",
                            timeout, len(result["timed_out"]), ", ".join(result["timed_out"]))
         return result
+
+
+async def next_process_update(registry, session_id, interval, *, progress, retry_delay):
+    """Wake at publication. Only progress and readerless recovery need a timer."""
+    if retry_delay is not None:
+        await asyncio.sleep(retry_delay)
+    session = registry.get(session_id)
+    event = getattr(session, "_completion_event", None)
+    if event is None:
+        if session is not None and not session.exited:
+            await asyncio.sleep(interval)  # legacy registry without a publication signal
+        return session
+    if event.is_set():
+        return session
+    readerless = session.detached and not session.output_log
+    with suppress(TimeoutError):
+        async with asyncio.timeout(interval if progress or readerless else None):
+            await event.wait_async()
+    # Re-resolve under the watcher's scope after a handoff, eviction or PID change.
+    return registry.get(session_id)

@@ -26,8 +26,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from hermes_cli.config import get_hermes_home
+from agent.async_utils import CompletionEvent
 from agent.redaction.exact_stream import ExactValueStreamScrubber
-
 from gateway.systemd_scope import (
     _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
     _systemd_run_user_scope_available, systemd_user_bus_env)
@@ -185,7 +185,7 @@ class ProcessSession:
     _watch_cooldown_until: float = field(default=0.0, repr=False)
     _watch_strike_candidate: bool = field(default=False, repr=False)
     _watch_consecutive_strikes: int = field(default=0, repr=False)
-    _completion_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _completion_event: CompletionEvent = field(default_factory=CompletionEvent, repr=False)
     _finish_claimed: bool = field(default=False, repr=False)
     _receipt_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     # The last stop of ``systemd_unit`` failed, so its descendants may still be alive; bulk
