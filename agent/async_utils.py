@@ -12,6 +12,7 @@ import asyncio
 import logging
 import threading
 from concurrent.futures import Future
+from contextlib import contextmanager
 from typing import Any, Coroutine, Optional
 
 
@@ -57,7 +58,22 @@ class CompletionEvent(threading.Event):
     def __init__(self):
         super().__init__()
         self._lock = threading.Lock()
+        self._groups: set[threading.Event] = set()
         self._listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+    @contextmanager
+    def signal_group(self, group: threading.Event):
+        """Wake a shared blocking waiter even if publication raced registration."""
+        with self._lock:
+            if self.is_set():
+                group.set()
+            else:
+                self._groups.add(group)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._groups.discard(group)
 
     async def wait_async(self) -> None:
         listener = asyncio.get_running_loop(), asyncio.Event()
@@ -75,6 +91,9 @@ class CompletionEvent(threading.Event):
         with self._lock:
             super().set()
             listeners, self._listeners = self._listeners, set()
+            groups, self._groups = self._groups, set()
+        for group in groups:
+            group.set()
         for loop, ready in listeners:
             try:
                 loop.call_soon_threadsafe(ready.set)

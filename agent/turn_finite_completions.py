@@ -44,17 +44,25 @@ def _wait_seconds(agent: Any) -> float:
     return max(deadline - time.monotonic(), 0.0)
 
 
+def _owned_exit(evt, owner: str) -> bool:
+    return (isinstance(evt, dict) and evt.get("type", "completion") == "completion"
+            and str(evt.get("owner_task_id") or "") == owner)
+
+
+def _queued_exit(registry, owner: str) -> bool:
+    queue = registry.completion_queue
+    with queue.mutex:
+        return any(_owned_exit(evt, owner) and not registry._drain_should_skip(str(evt.get("session_id") or ""))
+                   for evt in queue.queue)
+
+
 def _owned_completion_texts(registry, owner: str) -> list[str]:
     """Take this owner's queued completion events off the queue (others go back) and render them."""
     from agent.completion_notices.awaiting import drained_for
     from agent.completion_notices.rendering import format_process_notification
 
-    def owns(evt) -> bool:
-        return (isinstance(evt, dict) and evt.get("type", "completion") == "completion"
-                and str(evt.get("owner_task_id") or "") == owner)
-
     texts = []
-    with drained_for(registry, owns) as mine:
+    with drained_for(registry, lambda evt: _owned_exit(evt, owner)) as mine:
         for evt in mine:
             sid = str(evt.get("session_id") or "")
             # The model already read this exit through wait/log/poll: a second copy is noise.
@@ -119,7 +127,8 @@ def finite_completion_note(agent: Any, owner: Optional[str]) -> Optional[str]:
     # return_when="first" wakes on ANY owned job exiting so one slow sibling never starves a fast one.
     waited = _run_with_activity_heartbeat(
         agent, "background completion",
-        lambda: process_registry.wait_for_pending_completions(owner, timeout=seconds, return_when="first"))
+        lambda: process_registry.wait_for_pending_completions(
+            owner, timeout=seconds, return_when="first", already_ready=lambda: _queued_exit(process_registry, owner)))
     if not _can_continue_turn(agent):
         # Interrupted (or budget crossed) during the wait: leave queued exits unconsumed for the watcher.
         return None

@@ -152,3 +152,24 @@ def test_an_answer_on_the_last_model_call_leaves_the_completion_for_the_session(
     with finite_turn_scope(True):
         assert finite_completion_note(_agent(calls_made=2, max_iterations=2), "owner-last") is None
     assert _queued_for(session) and not pr.process_registry.is_completion_consumed(session.id)
+
+
+def test_exit_between_queue_drain_and_wait_resumes_before_slow_sibling(home, monkeypatch):
+    owner = "owner-drain-race"
+    slow = _spawn(home, "sleep 30", owner)
+    agent = _agent()
+
+    def publish_after_drain(_status):
+        # The gate emits this status after draining, just before taking its wait snapshot.
+        fast = _spawn(home, "echo RACE_DONE", owner)
+        wait_until(fast._completion_event.is_set, timeout=10, what="fast exit published")
+
+    def unexpected_wait(*_args, **_kwargs):
+        pytest.fail("a published result must resume the model before its sibling finishes")
+
+    agent._emit_diagnostic_status = publish_after_drain
+    monkeypatch.setattr(slow._completion_event, "wait", unexpected_wait)
+    with finite_turn_scope(True):
+        note = finite_completion_note(agent, owner)
+    assert note and "RACE_DONE" in note
+    assert not slow.exited
