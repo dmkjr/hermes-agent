@@ -114,3 +114,21 @@ async def test_cancelling_one_completion_listener_preserves_other_waiters():
     await asyncio.wait_for(active, 3)
     assert signal.wait(0)
     assert not signal._listeners
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_second_process_wakes_group_and_unsubscribes(early):
+    import threading
+
+    slow, fast = CompletionEvent(), CompletionEvent()
+    ready = threading.Event()
+    if early:
+        fast.set()
+    with slow.signal_group(ready), fast.signal_group(ready):
+        if not early:
+            assert not ready.is_set()
+            fast.set()
+        assert ready.is_set() and not slow.is_set()
+    ready.clear()
+    slow.set()
+    assert not ready.is_set()

@@ -8,12 +8,12 @@ for its ``notify_on_complete`` processes.
 """
 
 import asyncio
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 import logging
 import os
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from tools.context import is_interrupted
 
@@ -44,6 +44,19 @@ def process_deadline_floor(args: dict) -> float | None:
     return min(requested, max_timeout) if requested > 0 else None
 
 
+@contextmanager
+def _first_exit(group):
+    """Reconciliation still runs on a deadline, but every reader can wake the turn."""
+    if len(group) == 1:
+        yield group[0]._completion_event
+        return
+    ready = threading.Event()
+    with ExitStack() as subscriptions:
+        for session in group:
+            subscriptions.enter_context(session._completion_event.signal_group(ready))
+        yield ready
+
+
 class ProcessLingerMixin:
     """``ProcessRegistry``'s bounded wait for pending ``notify_on_complete`` completions; the registry
     supplies the state and hooks declared here."""
@@ -62,9 +75,18 @@ class ProcessLingerMixin:
     def _oneshot_completion_wait_seconds() -> float:
         raise NotImplementedError
 
+    def _reconcile_group(self, group) -> bool:
+        """Collect exits hidden by inherited pipes and detect a vanished detached process."""
+        for session in group:
+            with suppress(Exception):
+                self._reconcile_local_exit(session)
+                if self._refresh_detached_session(session) is None and len(group) == 1:
+                    return True
+        return False
+
     def wait_for_pending_completions(
         self, task_id: Optional[str] = None, *, timeout: float | None = None, poll_interval: float = 1.0,
-        return_when: str = "all",
+        return_when: str = "all", already_ready: Optional[Callable[[], bool]] = None,
     ) -> dict:
         """Bounded linger for ``notify_on_complete`` background processes at one-shot exit.
         A one-shot CLI run (``hermes -q/-Q/-z``) exits when its turn ends; a background
@@ -98,6 +120,10 @@ class ProcessLingerMixin:
             ]
         if not pending or timeout <= 0:
             return result
+        # Publication queues the result before setting the event. Check the queue AFTER
+        # the snapshot so a racing exit is either queued or among the sessions we watch.
+        if already_ready is not None and already_ready():
+            return result
         result["waited"] = [s.id for s in pending]
         logger.info("One-shot exit lingering (bounded %ss) for %d notify_on_complete background process(es): %s",
                     timeout, len(pending), ", ".join(s.id for s in pending))
@@ -109,24 +135,18 @@ class ProcessLingerMixin:
         step = min(interval, 0.1) if return_when == "first" and len(pending) > 1 else interval
         for group in groups:
             try:
-                while not any(s._completion_event.is_set() for s in group):
-                    if interrupted or is_interrupted():
-                        interrupted = True
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    # Reconcile first: catches direct-child exits whose reader is blocked on a pipe held
-                    # open by a descendant (#17327) and detached/env sessions, so the event actually fires.
-                    gone = False
-                    for s in group:
-                        with suppress(Exception):
-                            self._reconcile_local_exit(s)
-                            if self._refresh_detached_session(s) is None and len(group) == 1:
-                                gone = True
-                    if gone or any(s._completion_event.is_set() for s in group):
-                        break
-                    group[0]._completion_event.wait(min(remaining, step))
+                with _first_exit(group) as wake:
+                    while not any(s._completion_event.is_set() for s in group):
+                        if interrupted or is_interrupted():
+                            interrupted = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        gone = self._reconcile_group(group)
+                        if gone or any(s._completion_event.is_set() for s in group):
+                            break
+                        wake.wait(min(remaining, step))
             except KeyboardInterrupt:
                 interrupted = True
         result["completed"] = [s.id for s in pending if s._completion_event.is_set()]
