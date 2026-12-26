@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent.completion_notices import rendering
+from gateway.run import GatewayRunner
 from gateway.session_finite import finite_turn_scope, held_for_finite_turn, hold_for_finite_turn
 from terminal_backends.process_registry import process_registry
 
 
 def _runner():
-    from gateway.run import GatewayRunner
     runner = object.__new__(GatewayRunner)
     runner._load_background_notifications_mode = lambda: "concise"
     runner._build_process_completion_event = lambda watcher, session, session_id: {"type": "completion", "session_id": session_id}
@@ -27,16 +27,13 @@ def _runner():
 
 @pytest.fixture
 def exited(monkeypatch):
-    """One exited notify process; ``ticks`` is set once the watcher has looked at it three times."""
+    """One exited notify process; ``inspected`` is set once the watcher has observed the hold."""
     session = SimpleNamespace(id="proc_held", exited=True, exit_code=0, output_buffer="done",
                               owner_task_id="", task_id="")
-    ticks = asyncio.Event()
-    seen = [0]
+    inspected = asyncio.Event()
 
     def get(session_id):
-        seen[0] += 1
-        if seen[0] >= 3:
-            ticks.set()
+        inspected.set()
         return session if session_id == session.id else None
 
     monkeypatch.setattr(process_registry, "get", get)
@@ -44,11 +41,11 @@ def exited(monkeypatch):
     monkeypatch.setattr(rendering, "should_surface_notification", lambda _evt: True)
     monkeypatch.setattr(rendering, "format_process_notification", lambda _evt: "[IMPORTANT: done]")
     consumed = set()
-    return SimpleNamespace(session=session, ticks=ticks, consumed=consumed)
+    return SimpleNamespace(session=session, inspected=inspected, consumed=consumed)
 
 
 def _watcher(session):
-    return {"session_id": session.id, "check_interval": 0.01, "platform": "local", "chat_id": "c1",
+    return {"session_id": session.id, "check_interval": 300, "platform": "local", "chat_id": "c1",
             "thread_id": "", "session_key": "agent:main:local:dm:c1", "notify_on_complete": True}
 
 
@@ -58,7 +55,7 @@ async def test_a_held_completion_waits_for_the_turn_and_is_delivered_once_after(
     with finite_turn_scope(True):
         hold_for_finite_turn(exited.session)
         task = asyncio.create_task(runner._watch_process(_watcher(exited.session)))
-        await asyncio.wait_for(exited.ticks.wait(), 10)
+        await asyncio.wait_for(exited.inspected.wait(), 10)
         runner._enqueue_process_completion_notification.assert_not_awaited()
     await asyncio.wait_for(task, 10)  # the turn ended without taking it: the watcher writes it
     runner._enqueue_process_completion_notification.assert_awaited_once()
@@ -70,7 +67,7 @@ async def test_a_completion_the_turn_took_is_never_delivered_again(exited):
     with finite_turn_scope(True):
         hold_for_finite_turn(exited.session)
         task = asyncio.create_task(runner._watch_process(_watcher(exited.session)))
-        await asyncio.wait_for(exited.ticks.wait(), 10)
+        await asyncio.wait_for(exited.inspected.wait(), 10)
         exited.consumed.add(exited.session.id)  # the finite stop gate drained it
     await asyncio.wait_for(task, 10)
     runner._enqueue_process_completion_notification.assert_not_awaited()

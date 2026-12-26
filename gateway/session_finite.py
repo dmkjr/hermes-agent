@@ -4,6 +4,7 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from agent.async_utils import CompletionEvent
 from persistence.core.errors import AuthorityRefusal
 
 _finite_turn = ContextVar('finite_turn', default=None)
@@ -19,6 +20,7 @@ class _FiniteHolds:
 
 _finite_holds: ContextVar[_FiniteHolds | None] = ContextVar('finite_holds', default=None)
 # Refcounted holds across all running finite scopes so nested/overlapping scopes never clear each other.
+_hold_releases: dict[str, CompletionEvent] = {}
 _held_process_ids: Counter[str] = Counter()
 _holds_lock = threading.Lock()  # a registration and the turn's close never interleave
 _unattended_turn = ContextVar('unattended_turn', default=False)
@@ -79,6 +81,16 @@ def hold_for_finite_turn(session) -> bool:
         return not holds.closed and session.id in holds.ids
 
 
+async def wait_for_finite_turn_release(session_id: str) -> bool:
+    """Return True after waiting for the last holder. Recheck consumption on wake."""
+    with _holds_lock:
+        if not held_for_finite_turn(session_id):
+            return False
+        release = _hold_releases.setdefault(session_id, CompletionEvent())
+    await release.wait_async()
+    return True
+
+
 def held_for_finite_turn(session_id: str) -> bool:
     """Whether a running finite turn takes this process's completion (see :func:`hold_for_finite_turn`)."""
     return _held_process_ids.get(session_id, 0) > 0
@@ -103,6 +115,8 @@ def finite_turn_scope(finite, unattended=False, hermes_launched=False):
                         _held_process_ids[sid] = remaining
                     else:
                         _held_process_ids.pop(sid, None)
+                        if release := _hold_releases.pop(sid, None):
+                            release.set()
         _finite_holds.reset(holds_token)
         _hermes_launched_turn.reset(launched_token)
         _unattended_turn.reset(unattended_token)

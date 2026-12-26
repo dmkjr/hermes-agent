@@ -8,8 +8,9 @@ import warnings
 from concurrent.futures import Future
 from unittest.mock import patch
 
+import pytest
 
-from agent.async_utils import safe_schedule_threadsafe
+from agent.async_utils import CompletionEvent, safe_schedule_threadsafe
 
 
 # ---------------------------------------------------------------------------
@@ -97,3 +98,19 @@ class TestSafeScheduleThreadsafe:
             loop.close()
 
 
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_completion_listener_preserves_other_waiters():
+    signal = CompletionEvent()
+    cancelled = asyncio.create_task(signal.wait_async())
+    active = asyncio.create_task(signal.wait_async())
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    assert len(signal._listeners) == 1
+    await asyncio.to_thread(signal.set)
+    await asyncio.wait_for(active, 3)
+    assert signal.wait(0)
+    assert not signal._listeners

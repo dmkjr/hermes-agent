@@ -1876,13 +1876,14 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             live.discard(watcher["session_id"])
 
     async def _watch_process(self, watcher: dict) -> None:
-        """Poll a background process and push updates until it exits. Mode
+        """Watch a background process and push updates until it exits. Mode
         (``display.background_process_notifications``): concise (default one-liner; failures append
         the output tail) / all (running updates + final raw) / result (final raw) / error (final raw
         if exit != 0) / off."""
         from terminal_backends.process_registry import process_registry
         from agent.completion_notices.rendering import format_process_notification, should_surface_notification
-        from gateway.session_finite import held_for_finite_turn
+        from gateway.session_finite import wait_for_finite_turn_release
+        from terminal_backends.process_registry_wait import next_process_update
         session_id = watcher["session_id"]
         interval = watcher["check_interval"]
         platform_name = watcher.get("platform", "")
@@ -1890,15 +1891,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         thread_id = watcher.get("thread_id", "")
         agent_notify = watcher.get("notify_on_complete", False)
         notify_mode = self._load_background_notifications_mode()  # the owning profile's (scope bound above)
-        logger.debug("Process watcher started: %s (every %ss, notify=%s, agent_notify=%s)",
+        logger.debug("Process watcher started: %s (progress interval=%ss, notify=%s, agent_notify=%s)",
                       session_id, interval, notify_mode, agent_notify)
         silent = notify_mode == "off" and not agent_notify
         last_output_len = 0
         completion_attempts = 0
-        retry_interval = interval
+        retry_interval = None
         while True:
-            await asyncio.sleep(retry_interval)
-            session = process_registry.get(session_id)
+            session = await next_process_update(process_registry, session_id, interval,
+                progress=notify_mode == "all" and not agent_notify, retry_delay=retry_interval)
             if session is None:
                 break
             surface = should_surface_notification({
@@ -1918,7 +1919,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             current_output_len = len(session.output_buffer)
             has_new_output = current_output_len > last_output_len
             last_output_len = current_output_len
-            if session.exited and held_for_finite_turn(session_id):
+            if session.exited and await wait_for_finite_turn_release(session_id):
                 continue  # the finite turn that started it takes the completion; recheck once it ends
             if session.exited:
                 # Agent-notify: inject a synthetic message unless the agent already consumed the result via

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from concurrent.futures import Future
 from typing import Any, Coroutine, Optional
 
@@ -48,3 +49,34 @@ def consume_detached_task_result(task: asyncio.Future[Any]) -> None:
         task.exception()
     except (asyncio.CancelledError, Exception):
         pass
+
+
+class CompletionEvent(threading.Event):
+    """One-shot reader signal shared by blocking callers and event loops."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+    async def wait_async(self) -> None:
+        listener = asyncio.get_running_loop(), asyncio.Event()
+        with self._lock:
+            if self.is_set():
+                return
+            self._listeners.add(listener)
+        try:
+            await listener[1].wait()
+        finally:
+            with self._lock:
+                self._listeners.discard(listener)
+
+    def set(self) -> None:
+        with self._lock:
+            super().set()
+            listeners, self._listeners = self._listeners, set()
+        for loop, ready in listeners:
+            try:
+                loop.call_soon_threadsafe(ready.set)
+            except RuntimeError:
+                _DEFAULT_LOGGER.debug("Completion listener loop closed during shutdown", exc_info=True)
